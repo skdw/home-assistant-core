@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from datetime import timedelta
 from enum import StrEnum
 from functools import cached_property
 from http import HTTPStatus
@@ -13,7 +12,19 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
-from aioonkyo import Code, Kind, Status, Zone, command, query, status
+from aioonkyo import (
+    Code,
+    Kind,
+    NetArtType,
+    NetPlaybackState,
+    NetRepeatMode,
+    NetShuffleMode,
+    Status,
+    Zone,
+    command,
+    query,
+    status,
+)
 
 from homeassistant.components.media_player import (
     MediaPlayerEntity,
@@ -69,10 +80,48 @@ SUPPORTED_FEATURES_NET = (
     | MediaPlayerEntityFeature.STOP
     | MediaPlayerEntityFeature.NEXT_TRACK
     | MediaPlayerEntityFeature.PREVIOUS_TRACK
-    | MediaPlayerEntityFeature.SEEK
     | MediaPlayerEntityFeature.SHUFFLE_SET
     | MediaPlayerEntityFeature.REPEAT_SET
 )
+
+NET_REPEAT_MODE_MAP: dict[NetRepeatMode, RepeatMode] = {
+    NetRepeatMode.OFF: RepeatMode.OFF,
+    NetRepeatMode.ALL: RepeatMode.ALL,
+    NetRepeatMode.FOLDER: RepeatMode.ALL,
+    NetRepeatMode.ONE: RepeatMode.ONE,
+}
+
+NET_SERVICE_NAMES: dict[str, str] = {
+    "00": "Music Server (DLNA)",
+    "01": "My Favorites",
+    "02": "vTuner",
+    "03": "SiriusXM",
+    "04": "Pandora",
+    "05": "Rhapsody",
+    "06": "Last.fm",
+    "07": "Napster",
+    "08": "Slacker",
+    "09": "Mediafly",
+    "0A": "Spotify",
+    "0B": "AUPEO!",
+    "0C": "radiko",
+    "0D": "e-onkyo music",
+    "0E": "TuneIn",
+    "0F": "MP3tunes",
+    "10": "Simfy",
+    "11": "Home Media",
+    "12": "Deezer",
+    "13": "iHeartRadio",
+    "18": "AirPlay",
+    "1A": "onkyo music",
+    "1B": "TIDAL",
+    "1D": "Chromecast",
+    "40": "Chromecast",
+    "F0": "USB Front",
+    "F1": "USB Rear",
+    "F2": "Internet Radio",
+    "F3": "NET",
+}
 
 PLAYABLE_SOURCES = (
     InputSource.FM,
@@ -178,8 +227,6 @@ async def async_setup_entry(
             return
 
         zone = message.zone
-        if zone == Zone.DOCK:
-            zone = Zone.MAIN
 
         entity = entities.get(zone)
         if entity is not None:
@@ -215,23 +262,6 @@ def _url_hash(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()
 
 
-def _parse_net_time(value: str | None) -> float | None:
-    """Parse NET time in MM:SS or HH:MM:SS format to seconds."""
-    if value is None:
-        return None
-    parts = value.split(":")
-    if len(parts) not in (2, 3) or not all(part.isdigit() for part in parts):
-        return None
-    numbers = [int(part) for part in parts]
-    if len(numbers) == 2:
-        minutes, seconds = numbers
-        return float(minutes * 60 + seconds) if seconds < 60 else None
-    hours, minutes, seconds = numbers
-    if minutes >= 60 or seconds >= 60:
-        return None
-    return float(hours * 3600 + minutes * 60 + seconds)
-
-
 class OnkyoMediaPlayer(MediaPlayerEntity):
     """Onkyo Receiver Media Player (one per each zone)."""
 
@@ -245,6 +275,7 @@ class OnkyoMediaPlayer(MediaPlayerEntity):
     _supports_video_info: bool = False
     _supports_channel_muting: bool = False
     _supports_temporary_channel_levels: bool = False
+    _net_seek_supported: bool = False
 
     _query_state_task: asyncio.Task | None = None
     _query_av_info_task: asyncio.Task | None = None
@@ -281,15 +312,19 @@ class OnkyoMediaPlayer(MediaPlayerEntity):
         content: bytes | None,
         content_type: str | None,
         *,
+        source_url: str | None = None,
         write_state: bool = True,
     ) -> None:
         """Update cached image bytes and media_image_url."""
         self._media_image = (content, content_type)
         if content:
             image_hash = hashlib.sha256(content).hexdigest()
-            image_url: str | None = (
-                f"http://{self._manager.info.ip}/album_art.cgi?t={image_hash}"
+            base_url = (
+                source_url.split("?", 1)[0]
+                if source_url
+                else f"http://{self._manager.info.ip}/album_art.cgi"
             )
+            image_url: str | None = f"{base_url}?t={image_hash}"
             self._attr_media_image_hash = image_hash
         else:
             image_url = None
@@ -305,7 +340,7 @@ class OnkyoMediaPlayer(MediaPlayerEntity):
         if write_state:
             self.async_write_ha_state()
 
-    def _update_media_image_url(self) -> None:
+    def _update_media_image_url(self, *, url: str | None = None) -> None:
         """Schedule an async fetch of the receiver's current album art."""
         if self._media_image_task is not None:
             self._media_image_task.cancel()
@@ -316,45 +351,64 @@ class OnkyoMediaPlayer(MediaPlayerEntity):
             self._attr_media_album_name,
             self._attr_media_title,
         )
-        if not any(metadata):
+        if url is None and not any(metadata):
             self._set_media_image(None, None, write_state=False)
             return
 
-        self._media_image_task = asyncio.create_task(self._async_fetch_album_art())
+        self._media_image_task = asyncio.create_task(
+            self._async_fetch_album_art(url=url)
+        )
 
-    async def _async_fetch_album_art(self) -> None:
-        """Fetch album_art.cgi with retries for DLNA transition delay."""
-        url = f"http://{self._manager.info.ip}/album_art.cgi"
+    async def _async_fetch_album_art(self, *, url: str | None = None) -> None:
+        """Fetch album art with retries for transition delay and stale bytes."""
+        target_url = url or f"http://{self._manager.info.ip}/album_art.cgi"
         session = async_get_clientsession(self.hass)
+        previous_hash = getattr(self, "_attr_media_image_hash", None)
+        last_valid: tuple[bytes, str] | None = None
 
-        for attempt in range(4):
-            if attempt > 0:
-                await asyncio.sleep(1.5)
-            try:
-                async with session.get(
-                    url, timeout=aiohttp.ClientTimeout(total=5)
-                ) as response:
-                    if response.status == HTTPStatus.OK:
+        try:
+            for attempt in range(5):
+                if attempt > 0:
+                    await asyncio.sleep(0.8)
+                try:
+                    async with session.get(
+                        target_url, timeout=aiohttp.ClientTimeout(total=5)
+                    ) as response:
+                        if response.status != HTTPStatus.OK:
+                            continue
                         body = await response.read()
                         content_type = (
                             response.headers.get("Content-Type", "")
                             .split(";")[0]
                             .strip()
                         )
-                        if (
+                        if not (
                             len(body) > 64
                             and content_type.startswith("image/")
                             and body.startswith(b"\xff\xd8\xff")
                             and body.endswith(b"\xff\xd9")
                         ):
-                            self._set_media_image(body, content_type)
-                            self._media_image_task = None
-                            return
-            except (TimeoutError, aiohttp.ClientError):
-                pass
+                            continue
 
-        self._set_media_image(None, None)
-        self._media_image_task = None
+                        last_valid = (body, content_type)
+                        body_hash = hashlib.sha256(body).hexdigest()
+                        if previous_hash and body_hash == previous_hash:
+                            continue
+
+                        self._set_media_image(
+                            body, content_type, source_url=target_url
+                        )
+                        return
+                except (TimeoutError, aiohttp.ClientError):
+                    pass
+
+            if last_valid is not None:
+                self._set_media_image(*last_valid, source_url=target_url)
+            else:
+                self._set_media_image(None, None)
+        finally:
+            if self._media_image_task is asyncio.current_task():
+                self._media_image_task = None
 
     def __init__(
         self,
@@ -462,6 +516,9 @@ class OnkyoMediaPlayer(MediaPlayerEntity):
             await self._manager.write(query.NetPlayStatus())
             await self._manager.write(query.NetTime())
             await self._manager.write(query.NetTrack())
+            await self._manager.write(
+                command.NetJacketArt(command.NetJacketArt.Param.REQUEST)
+            )
 
     def cancel_tasks(self) -> None:
         """Cancel the tasks."""
@@ -618,6 +675,20 @@ class OnkyoMediaPlayer(MediaPlayerEntity):
                 f"Invalid operation '{operation}' for TV operation: {err}"
             ) from err
 
+    def _update_net_supported_features(self) -> None:
+        """Update NET transport and seek feature flags for the current source."""
+        source_param = self._rev_source_mapping.get(self._attr_source or "")
+        if self._zone is Zone.MAIN and source_param == InputSource.NETWORK:
+            self._attr_supported_features |= SUPPORTED_FEATURES_NET
+            if self._net_seek_supported:
+                self._attr_supported_features |= MediaPlayerEntityFeature.SEEK
+            else:
+                self._attr_supported_features &= ~MediaPlayerEntityFeature.SEEK
+        else:
+            self._attr_supported_features &= ~(
+                SUPPORTED_FEATURES_NET | MediaPlayerEntityFeature.SEEK
+            )
+
     def process_update(self, message: status.Known) -> None:
         """Process update."""
         match message:
@@ -664,6 +735,7 @@ class OnkyoMediaPlayer(MediaPlayerEntity):
                     self._attr_media_duration = None
                     self._attr_shuffle = None
                     self._attr_repeat = None
+                    self._net_seek_supported = False
                     self._update_media_image_url()
                 self._attr_source = source_name
                 source_param = self._rev_source_mapping.get(source_name)
@@ -677,10 +749,7 @@ class OnkyoMediaPlayer(MediaPlayerEntity):
                     )
                 ):
                     self._attr_state = MediaPlayerState.ON
-                if self._zone is Zone.MAIN and source_param == InputSource.NETWORK:
-                    self._attr_supported_features |= SUPPORTED_FEATURES_NET
-                else:
-                    self._attr_supported_features &= ~SUPPORTED_FEATURES_NET
+                self._update_net_supported_features()
 
                 self._query_av_info_delayed()
                 self._query_net_info_delayed()
@@ -714,47 +783,77 @@ class OnkyoMediaPlayer(MediaPlayerEntity):
             case status.TunerPreset(param=preset):
                 self._attr_extra_state_attributes[ATTR_PRESET] = preset
 
-            case status.NetArtist(value=artist):
-                self._attr_media_artist = artist
-                self._update_media_image_url()
+            case status.NetArtist(text=artist):
+                new_artist = artist or None
+                if new_artist != self._attr_media_artist:
+                    self._attr_media_artist = new_artist
+                    self._update_media_image_url()
 
-            case status.NetAlbum(value=album):
-                self._attr_media_album_name = album
-                self._update_media_image_url()
+            case status.NetAlbum(text=album):
+                new_album = album or None
+                if new_album != self._attr_media_album_name:
+                    self._attr_media_album_name = new_album
+                    self._update_media_image_url()
 
-            case status.NetTitle(value=title):
-                self._attr_media_title = title
-                self._update_media_image_url()
+            case status.NetTitle(text=title):
+                new_title = title or None
+                if new_title != self._attr_media_title:
+                    self._attr_media_title = new_title
+                    self._update_media_image_url()
 
-            case status.NetMenu(service=service):
-                self._attr_media_channel = service
+            case status.NetMenu(service=service, seek=seek):
+                self._attr_media_channel = (
+                    NET_SERVICE_NAMES.get(service, service)
+                    if service is not None
+                    else None
+                )
+                self._net_seek_supported = bool(seek)
+                self._update_net_supported_features()
+
+            case status.NetJacketArt() as jacket_art:
+                if jacket_art.image_type is NetArtType.NONE:
+                    if self._media_image_task is not None:
+                        self._media_image_task.cancel()
+                        self._media_image_task = None
+                    self._set_media_image(None, None, write_state=False)
+                elif jacket_art.url is not None:
+                    self._update_media_image_url(url=jacket_art.url)
 
             case status.NetPlayStatus() as net_status:
                 # A late NET status can arrive after the receiver reports standby.
                 # Keep the power state authoritative while still updating NET metadata.
+                was_playing = self._attr_state == MediaPlayerState.PLAYING
                 if self.state is not MediaPlayerState.OFF:
-                    if net_status.playback_state == "playing":
+                    if net_status.playback in (
+                        NetPlaybackState.PLAYING,
+                        NetPlaybackState.FAST_FORWARD,
+                        NetPlaybackState.FAST_REVERSE,
+                    ):
                         self._attr_state = MediaPlayerState.PLAYING
-                        self._update_media_image_url()
-                    elif net_status.playback_state == "paused":
+                        if not was_playing:
+                            self._update_media_image_url()
+                    elif net_status.playback is NetPlaybackState.PAUSED:
                         self._attr_state = MediaPlayerState.PAUSED
-                    elif net_status.playback_state in ("stopped", "ended"):
+                    elif net_status.playback in (
+                        NetPlaybackState.STOPPED,
+                        NetPlaybackState.END,
+                    ):
                         self._attr_state = MediaPlayerState.IDLE
-                if net_status.repeat_mode is not None:
-                    self._attr_repeat = (
-                        RepeatMode.ALL
-                        if net_status.repeat_mode == "folder"
-                        else net_status.repeat_mode
-                    )
-                if net_status.shuffle_mode is not None:
-                    self._attr_shuffle = net_status.shuffle_mode != "off"
+                if net_status.repeat is NetRepeatMode.DISABLED:
+                    self._attr_repeat = None
+                elif net_status.repeat in NET_REPEAT_MODE_MAP:
+                    self._attr_repeat = NET_REPEAT_MODE_MAP[net_status.repeat]
+                if net_status.shuffle is NetShuffleMode.DISABLED:
+                    self._attr_shuffle = None
+                elif net_status.shuffle is not None:
+                    self._attr_shuffle = net_status.shuffle is not NetShuffleMode.OFF
 
-            case status.NetTime() as net_time:
-                self._attr_media_position = _parse_net_time(net_time.elapsed_time)
-                self._attr_media_duration = _parse_net_time(net_time.track_time)
+            case status.NetTime(position=position, duration=duration):
+                self._attr_media_position = position
+                self._attr_media_duration = duration
                 self._attr_media_position_updated_at = dt_util.utcnow()
 
-            case status.NetTrack(track_number=track_number):
+            case status.NetTrack(current=track_number):
                 self._attr_media_track = track_number
 
             case status.AudioInformation():
@@ -854,51 +953,52 @@ class OnkyoMediaPlayer(MediaPlayerEntity):
             await self._manager.write(query.NetPlayStatus())
             await self._manager.write(query.NetTime())
             await self._manager.write(query.NetTrack())
+            await self._manager.write(
+                command.NetJacketArt(command.NetJacketArt.Param.REQUEST)
+            )
             self._query_net_info_task = None
 
         self._query_net_info_task = asyncio.create_task(coro())
 
-    async def _async_net_control(self, operation: command.NetControl.Param) -> None:
+    async def _async_net_operation(
+        self, operation: command.NetOperation.Param
+    ) -> None:
         """Send a NET/USB transport operation."""
-        await self._manager.write(command.NetControl(operation))
+        await self._manager.write(command.NetOperation(operation))
 
     async def async_media_play(self) -> None:
         """Resume NET playback."""
-        await self._async_net_control(command.NetControl.Param.PLAY)
+        await self._async_net_operation(command.NetOperation.Param.PLAY)
 
     async def async_media_pause(self) -> None:
         """Pause NET playback."""
-        await self._async_net_control(command.NetControl.Param.PAUSE)
+        await self._async_net_operation(command.NetOperation.Param.PAUSE)
 
     async def async_media_stop(self) -> None:
         """Stop NET playback."""
-        await self._async_net_control(command.NetControl.Param.STOP)
+        await self._async_net_operation(command.NetOperation.Param.STOP)
 
     async def async_media_next_track(self) -> None:
         """Skip to the next NET track."""
-        await self._async_net_control(command.NetControl.Param.TRACK_UP)
+        await self._async_net_operation(command.NetOperation.Param.NEXT)
 
     async def async_media_previous_track(self) -> None:
         """Skip to the previous NET track."""
-        await self._async_net_control(command.NetControl.Param.TRACK_DOWN)
+        await self._async_net_operation(command.NetOperation.Param.PREVIOUS)
 
     async def async_media_seek(self, position: float) -> None:
         """Seek within the current NET track."""
-        await self._manager.write(
-            command.NetTimeSeek(time=timedelta(seconds=max(0, position)))
-        )
+        await self._manager.write(command.NetTimeSeek(max(0, round(position))))
 
     async def async_set_shuffle(self, shuffle: bool) -> None:
         """Set NET shuffle mode."""
         if self._attr_shuffle != shuffle:
-            await self._async_net_control(command.NetControl.Param.RANDOM)
+            await self._async_net_operation(command.NetOperation.Param.RANDOM)
 
     async def async_set_repeat(self, repeat: RepeatMode) -> None:
         """Set NET repeat mode."""
-        desired = str(repeat)
-        current = self._attr_repeat
-        if desired != current:
+        if repeat != self._attr_repeat:
             # NTC REPEAT advances the receiver's repeat mode; the status query
             # keeps HA synchronized with the receiver's resulting mode.
-            await self._async_net_control(command.NetControl.Param.REPEAT)
+            await self._async_net_operation(command.NetOperation.Param.REPEAT)
             await self._manager.write(query.NetPlayStatus())
